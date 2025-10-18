@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>NeRF Viewer</title>
+    <style>
+      html, body { margin: 0; height: 100%; }
+      #c { width: 100%; height: 100%; display: block; }
+      .ui { position: absolute; top: 10px; left: 10px; color: #eee; font-family: sans-serif; background: rgba(0,0,0,0.4); padding: 8px; border-radius: 6px; }
+    </style>
+  </head>
+  <body>
+    <canvas id="c"></canvas>
+    <div class="ui">
+      <div style="margin-bottom:6px;">
+        Drop exported volume into <code>public/volume</code> and refresh. This viewer raymarches the volume (requires WebGL2).
+      </div>
+      <div style="margin-bottom:6px;">
+        Or upload files here (volume_meta.json, rgb.bin, sigma.bin):
+        <button id="chooseFiles" style="margin-left:6px;">Choose files…</button>
+        <input id="fileInput" type="file" multiple accept=".json,.bin" style="display:none;" />
+      </div>
+      <div style="margin:8px 0; padding-top:6px; border-top:1px solid rgba(255,255,255,0.15);">
+        Upload dataset ZIP to train server-side (images/ + transforms_train.json):
+        <input id="datasetZip" type="file" accept=".zip" style="margin-left:6px;" />
+        <button id="uploadDataset" style="margin-left:6px;">Upload & Train</button>
+        <div id="serverStatus" style="margin-top:6px;color:#cfe; font-size:12px;"></div>
+      </div>
+      <div style="margin:8px 0; padding-top:6px; border-top:1px solid rgba(255,255,255,0.15);">
+        Current volume controls:
+        <button id="downloadVolume" style="margin-left:6px;">Download volume files</button>
+        <label style="display:block;margin:6px 0;">
+          Exposure: <span id="expVal">1.0</span>
+          <input id="exposure" type="range" min="0.1" max="3.0" step="0.1" value="1.0" style="width:220px; vertical-align:middle;" />
+        </label>
+        <label style="display:block;margin:6px 0;">
+          Background:
+          <input id="bgColor" type="color" value="#202025" />
+        </label>
+      </div>
+      <div id="status" style="margin-bottom:6px;color:#bde; font-size:12px;"></div>
+      <label style="display:block;margin:4px 0;">
+        Steps: <span id="stepsVal">128</span>
+        <input id="steps" type="range" min="16" max="512" step="16" value="128" style="width:220px; vertical-align:middle;" />
+      </label>
+      <label style="display:block;margin:4px 0;">
+        Sigma scale: <span id="sigmaVal">1.0</span>
+        <input id="sigma" type="range" min="0.1" max="5" step="0.1" value="1.0" style="width:220px; vertical-align:middle;" />
+      </label>
+    </div>
+    <script type="module">
+      import * as THREE from 'https://unpkg.com/three@0.160.0/build/three.module.js';
+      import { OrbitControls } from 'https://unpkg.com/three@0.160.0/examples/jsm/controls/OrbitControls.js';
+
+  const canvas = document.getElementById('c');
+      const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+      const scene = new THREE.Scene();
+      scene.background = new THREE.Color(0x202025);
+      const camera = new THREE.PerspectiveCamera(60, 2, 0.01, 100);
+      camera.position.set(1.5, 1.0, 2.0);
+      const controls = new OrbitControls(camera, renderer.domElement);
+      controls.target.set(0,0,0);
+      controls.update();
+
+      const light = new THREE.HemisphereLight(0xffffff, 0x202020, 1.0);
+      scene.add(light);
+
+      function resizeRendererToDisplaySize(renderer) {
+        const canvas = renderer.domElement;
+        const width = canvas.clientWidth;
+        const height = canvas.clientHeight;
+        const needResize = canvas.width !== width || canvas.height !== height;
+        if (needResize) {
+          renderer.setSize(width, height, false);
+        }
+        return needResize;
+      }
+
+      function isWebGL2(renderer) {
+        return renderer.capabilities.isWebGL2 === true;
+      }
+
+      // UI bindings
+      const stepsSlider = document.getElementById('steps');
+      const sigmaSlider = document.getElementById('sigma');
+      const stepsVal = document.getElementById('stepsVal');
+      const sigmaVal = document.getElementById('sigmaVal');
+      const chooseFilesBtn = document.getElementById('chooseFiles');
+      const fileInput = document.getElementById('fileInput');
+      const statusEl = document.getElementById('status');
+  const datasetZip = document.getElementById('datasetZip');
+  const uploadDatasetBtn = document.getElementById('uploadDataset');
+  const serverStatus = document.getElementById('serverStatus');
+  const downloadBtn = document.getElementById('downloadVolume');
+  const exposureSlider = document.getElementById('exposure');
+  const expVal = document.getElementById('expVal');
+  const bgColor = document.getElementById('bgColor');
+      let volumeMaterial = null; // populated after volume loads
+      let volumeMesh = null;
+      let rgbTex = null;
+      let sigmaTex = null;
+  let rgbArrayData = null; // Float32Array of current volume RGB
+  let sigmaArrayData = null; // Float32Array of current volume Sigma
+  let metaData = null; // current meta JSON
+
+      function updateUniformsFromUI() {
+        if (!volumeMaterial) return;
+        const steps = parseInt(stepsSlider.value, 10);
+        const sigmaScale = parseFloat(sigmaSlider.value);
+        volumeMaterial.uniforms.uSteps.value = steps;
+        volumeMaterial.uniforms.uSigmaScale.value = sigmaScale;
+        volumeMaterial.uniforms.uExposure.value = parseFloat(exposureSlider.value);
+      }
+
+      stepsSlider.addEventListener('input', () => {
+        stepsVal.textContent = stepsSlider.value;
+        updateUniformsFromUI();
+      });
+      sigmaSlider.addEventListener('input', () => {
+        sigmaVal.textContent = Number(sigmaSlider.value).toFixed(1);
+        updateUniformsFromUI();
+      });
+
+      function setStatus(msg, color = '#bde') {
+        statusEl.textContent = msg;
+        statusEl.style.color = color;
+      }
+
+      function setServerStatus(msg, color = '#cfe') {
+        serverStatus.textContent = msg;
+        serverStatus.style.color = color;
+      }
+
+      function disposeCurrentVolume() {
+        if (volumeMesh) {
+          scene.remove(volumeMesh);
+          volumeMesh.geometry?.dispose?.();
+          volumeMesh = null;
+        }
+        if (volumeMaterial) {
+          volumeMaterial.dispose?.();
+          volumeMaterial = null;
+        }
+        if (rgbTex) { rgbTex.dispose?.(); rgbTex = null; }
+        if (sigmaTex) { sigmaTex.dispose?.(); sigmaTex = null; }
+        rgbArrayData = null;
+        sigmaArrayData = null;
+        metaData = null;
+      }
+
+      function makeData3DTexture(data, width, height, depth, format) {
+        const tex = new THREE.Data3DTexture(data, width, height, depth);
+        tex.format = format;
+        tex.type = THREE.FloatType;
+        tex.minFilter = THREE.LinearFilter;
+        tex.magFilter = THREE.LinearFilter;
+        tex.unpackAlignment = 1;
+        tex.needsUpdate = true;
+        return tex;
+      }
+
+      async function mountVolume(meta, rgbArray, sigmaArray) {
+        const [Z, Y, X] = meta.shape; // [z,y,x]
+        const aabb = meta.aabb; // [xmin,xmax,ymin,ymax,zmin,zmax]
+
+        if (!isWebGL2(renderer)) {
+          const msg = document.createElement('div');
+          msg.textContent = 'WebGL2 not available; volume raymarching disabled.';
+          msg.style.position = 'absolute';
+          msg.style.bottom = '10px';
+          msg.style.left = '10px';
+          msg.style.color = '#ff8';
+          document.body.appendChild(msg);
+          return;
+        }
+
+        disposeCurrentVolume();
+
+  // Build 3D textures
+        rgbTex = makeData3DTexture(rgbArray, X, Y, Z, THREE.RGBFormat);
+        sigmaTex = makeData3DTexture(sigmaArray, X, Y, Z, THREE.RedFormat);
+  // Save data for download
+  rgbArrayData = rgbArray;
+  sigmaArrayData = sigmaArray;
+  metaData = meta;
+
+        const [xmin,xmax,ymin,ymax,zmin,zmax] = aabb;
+        const size = new THREE.Vector3(xmax-xmin, ymax-ymin, zmax-zmin);
+        const center = new THREE.Vector3((xmax+xmin)/2, (ymax+ymin)/2, (zmax+zmin)/2);
+
+        // Create a box mesh representing the AABB; raymarch in fragment shader
+        const geo = new THREE.BoxGeometry(size.x, size.y, size.z);
+        const mat = new THREE.ShaderMaterial({
+          glslVersion: THREE.GLSL3,
+          transparent: true,
+          depthWrite: false,
+          uniforms: {
+            uRGB: { value: rgbTex },
+            uSigma: { value: sigmaTex },
+            uDims: { value: new THREE.Vector3(X, Y, Z) },
+            uAABBMin: { value: new THREE.Vector3(xmin, ymin, zmin) },
+            uAABBMax: { value: new THREE.Vector3(xmax, ymax, zmax) },
+            uSteps: { value: 128 },
+            uSigmaScale: { value: 1.0 },
+            uExposure: { value: 1.0 },
+          },
+          vertexShader: `
+            in vec3 position;
+            uniform mat4 modelViewMatrix;
+            uniform mat4 projectionMatrix;
+            out vec3 vPosWorld;
+            void main() {
+              vec4 posWorld = modelViewMatrix * vec4(position, 1.0);
+              vPosWorld = (inverse(modelViewMatrix) * posWorld).xyz; // not used; keep for extension
+              gl_Position = projectionMatrix * posWorld;
+            }
+          `,
+          fragmentShader: `
+            precision highp float;
+            uniform sampler3D uRGB;
+            uniform sampler3D uSigma;
+            uniform vec3 uDims;
+            uniform vec3 uAABBMin;
+            uniform vec3 uAABBMax;
+            uniform int uSteps;
+            uniform float uSigmaScale;
+            uniform float uExposure;
+
+            // Ray-box intersection
+            bool intersectAABB(vec3 ro, vec3 rd, vec3 bmin, vec3 bmax, out float t0, out float t1) {
+              vec3 inv = 1.0 / rd;
+              vec3 tbot = (bmin - ro) * inv;
+              vec3 ttop = (bmax - ro) * inv;
+              vec3 tmin = min(ttop, tbot);
+              vec3 tmax = max(ttop, tbot);
+              t0 = max(max(tmin.x, tmin.y), tmin.z);
+              t1 = min(min(tmax.x, tmax.y), tmax.z);
+              return t1 > max(t0, 0.0);
+            }
+
+            vec4 sampleVolume(vec3 p) {
+              // map world p in [aabb] to texture coords [0,1]
+              vec3 uvw = (p - uAABBMin) / (uAABBMax - uAABBMin);
+              vec3 rgb = texture(uRGB, uvw).rgb;
+              float sigma = texture(uSigma, uvw).r * uSigmaScale;
+              return vec4(rgb, sigma);
+            }
+
+            void main() {
+              // Reconstruct ray in world space
+              vec3 ro = cameraPosition;
+              vec3 rd = normalize((inverse(viewMatrix) * vec4(gl_FragCoord.xy / vec2(viewport.zw), 1.0, 1.0)).xyz - ro);
+              // The above viewport math is non-trivial in raw fragment shader; fallback: approximate rd using surface normal
+              // Simpler hack: get rd from fragment position by computing direction to box center
+              vec3 center = 0.5*(uAABBMin + uAABBMax);
+              rd = normalize(center - ro);
+
+              float t0, t1;
+              if (!intersectAABB(ro, rd, uAABBMin, uAABBMax, t0, t1)) discard;
+
+              int steps = uSteps;
+              float dt = (t1 - t0) / float(steps);
+              vec3 pos = ro + rd * t0;
+              vec3 dpos = rd * dt;
+              vec3 accumRGB = vec3(0.0);
+              float accumT = 1.0;
+              for (int i = 0; i < 1024; ++i) {
+                if (i >= steps) break;
+                vec4 s = sampleVolume(pos);
+                float alpha = 1.0 - exp(-s.a * dt);
+                vec3 contrib = s.rgb * alpha;
+                accumRGB += accumT * contrib;
+                accumT *= (1.0 - alpha);
+                if (accumT < 0.01) break;
+                pos += dpos;
+              }
+              gl_FragColor = vec4(accumRGB * uExposure, 1.0 - accumT);
+            }
+          `,
+        });
+        volumeMaterial = mat;
+        // initialize uniforms from UI in case sliders were changed before load
+        updateUniformsFromUI();
+
+        volumeMesh = new THREE.Mesh(geo, mat);
+        volumeMesh.position.copy(center);
+        scene.add(volumeMesh);
+      }
+
+      async function loadVolume(baseUrl = 'public/volume') {
+        const meta = await (await fetch(`${baseUrl}/volume_meta.json`)).json();
+        const rgb = new Float32Array(await (await fetch(`${baseUrl}/rgb.bin`)).arrayBuffer());
+        const sigma = new Float32Array(await (await fetch(`${baseUrl}/sigma.bin`)).arrayBuffer());
+        await mountVolume(meta, rgb, sigma);
+      }
+
+      loadVolume().then(() => setStatus('Loaded volume from public/volume')).catch(() => setStatus('No volume in public/volume yet.', '#ccc'));
+
+      function filesToMap(fileList) {
+        const map = {};
+        for (const f of fileList) map[f.name.toLowerCase()] = f;
+        return map;
+      }
+
+      async function loadVolumeFromFiles(fileList) {
+        const files = filesToMap(fileList);
+        const metaFile = files['volume_meta.json'];
+        const rgbFile = files['rgb.bin'];
+        const sigmaFile = files['sigma.bin'];
+        if (!metaFile || !rgbFile || !sigmaFile) {
+          setStatus('Please provide volume_meta.json, rgb.bin, and sigma.bin', '#f99');
+          return;
+        }
+        try {
+          const meta = JSON.parse(await metaFile.text());
+          const rgb = new Float32Array(await rgbFile.arrayBuffer());
+          const sigma = new Float32Array(await sigmaFile.arrayBuffer());
+          await mountVolume(meta, rgb, sigma);
+          setStatus('Loaded volume from uploaded files');
+        } catch (e) {
+          console.error(e);
+          setStatus('Failed to load uploaded volume', '#f99');
+        }
+      }
+
+      chooseFilesBtn.addEventListener('click', () => fileInput.click());
+      fileInput.addEventListener('change', (e) => {
+        if (e.target.files && e.target.files.length) {
+          loadVolumeFromFiles(e.target.files);
+        }
+      });
+
+      // Drag & drop anywhere on the window
+      window.addEventListener('dragover', (e) => { e.preventDefault(); });
+      window.addEventListener('drop', (e) => {
+        e.preventDefault();
+        const items = e.dataTransfer?.files;
+        if (items && items.length) {
+          loadVolumeFromFiles(items);
+        }
+      });
+
+      // Backend dataset upload
+      let pollTimer = null;
+      async function postDatasetZip(file) {
+        const fd = new FormData();
+        fd.append('file', file, file.name);
+        const res = await fetch('http://localhost:8001/upload', { method: 'POST', body: fd });
+        if (!res.ok) throw new Error(await res.text());
+        return res.json();
+      }
+
+      async function pollStatus(jobId) {
+        try {
+          const res = await fetch(`http://localhost:8001/status/${jobId}`);
+          if (!res.ok) throw new Error(await res.text());
+          const js = await res.json();
+          setServerStatus(`Job ${js.jobId}: ${js.status} — ${js.message}`);
+          if (js.status === 'done') {
+            clearInterval(pollTimer);
+            pollTimer = null;
+            // Reload the volume folder; backend exported to viewer/public/volume
+            await loadVolume();
+            setStatus('Loaded volume exported by backend');
+          } else if (js.status === 'error') {
+            clearInterval(pollTimer);
+            pollTimer = null;
+            setServerStatus(`Job ${js.jobId}: error — ${js.message}`, '#f99');
+          }
+        } catch (e) {
+          console.error(e);
+          setServerStatus('Failed to query status', '#f99');
+        }
+      }
+
+      uploadDatasetBtn.addEventListener('click', async () => {
+        const file = datasetZip.files?.[0];
+        if (!file) { setServerStatus('Pick a ZIP first', '#f99'); return; }
+        try {
+          setServerStatus('Uploading ZIP…');
+          const js = await postDatasetZip(file);
+          setServerStatus(`Job ${js.jobId}: ${js.status}`);
+          if (pollTimer) clearInterval(pollTimer);
+          pollTimer = setInterval(() => pollStatus(js.jobId), 3000);
+        } catch (e) {
+          console.error(e);
+          setServerStatus('Upload failed', '#f99');
+        }
+      });
+
+      function downloadBlob(filename, blob) {
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        URL.revokeObjectURL(a.href);
+        a.remove();
+      }
+
+      downloadBtn.addEventListener('click', () => {
+        if (!metaData || !rgbArrayData || !sigmaArrayData) {
+          setStatus('No volume loaded to download', '#f99');
+          return;
+        }
+        const metaBlob = new Blob([JSON.stringify(metaData, null, 2)], { type: 'application/json' });
+        const rgbBlob = new Blob([rgbArrayData.buffer], { type: 'application/octet-stream' });
+        const sigmaBlob = new Blob([sigmaArrayData.buffer], { type: 'application/octet-stream' });
+        downloadBlob('volume_meta.json', metaBlob);
+        downloadBlob('rgb.bin', rgbBlob);
+        downloadBlob('sigma.bin', sigmaBlob);
+      });
+
+      exposureSlider.addEventListener('input', () => {
+        expVal.textContent = Number(exposureSlider.value).toFixed(1);
+        updateUniformsFromUI();
+      });
+
+      bgColor.addEventListener('input', () => {
+        const hex = bgColor.value; // #RRGGBB
+        const r = parseInt(hex.slice(1,3), 16) / 255;
+        const g = parseInt(hex.slice(3,5), 16) / 255;
+        const b = parseInt(hex.slice(5,7), 16) / 255;
+        scene.background = new THREE.Color(r, g, b);
+      });
+
+      function render() {
+        if (resizeRendererToDisplaySize(renderer)) {
+          const canvas = renderer.domElement;
+          camera.aspect = canvas.clientWidth / canvas.clientHeight;
+          camera.updateProjectionMatrix();
+        }
+        renderer.render(scene, camera);
+        requestAnimationFrame(render);
+      }
+      requestAnimationFrame(render);
+    </script>
+  </body>
+  </html>

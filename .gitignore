@@ -1,0 +1,17 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Outputs
+out/
+viewer/public/volume/
+
+# VS Code
+.vscode/
+
+# OS
+*.DS_Store
+Thumbs.db
